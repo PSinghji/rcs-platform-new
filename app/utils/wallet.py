@@ -114,3 +114,40 @@ async def campaign_debit_transaction(current_user, amount, campaign_name, debit_
         return True, "Success"
     except Exception as e:
         return False, str(e)
+
+def refund_campaign_charge(user_id, amount, campaign_name, actor_id, campaign_id=None):
+    """Credit a campaign charge back to its owner and write a ledger entry.
+
+    Unlike perform_wallet_transaction, this never moves money out of the
+    actor's wallet: an admin cancelling a user's campaign refunds the user
+    from the platform, not from the admin's own balance.
+    """
+    from pymongo import ReturnDocument
+
+    amount = float(amount or 0)
+    if amount <= 0:
+        return True, "Nothing to refund"
+
+    user_oid = ObjectId(str(user_id))
+    updated_user = users_col.find_one_and_update(
+        {"_id": user_oid},
+        {"$inc": {"wallet_balance": amount}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not updated_user:
+        return False, "Campaign owner not found"
+
+    balance_after = float(updated_user.get("wallet_balance", 0))
+    ledger_col.insert_one(
+        wallet_ledger_document(
+            user_id=user_oid,
+            action="credit",
+            amount=amount,
+            balance_before=balance_after - amount,
+            balance_after=balance_after,
+            reason=f"Campaign cancelled: {campaign_name}",
+            created_by=ObjectId(str(actor_id)),
+            reference_id=campaign_id,
+        )
+    )
+    return True, "Refunded"

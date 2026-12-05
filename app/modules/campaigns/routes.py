@@ -27,6 +27,16 @@ from app.models.campaign import campaign_document
 from app.models.message import message_document
 from app.utils.wallet import perform_wallet_transaction, debit_wallet , campaign_debit_transaction
 from app.utils.notifications import send_campaign_alert
+from app.utils.scheduling import (
+    DEFAULT_SCHEDULE_TIMEZONE,
+    STATUS_SCHEDULED,
+    ScheduleError,
+    format_ist,
+    resolve_schedule,
+    to_object_id,
+    user_can_access_campaign,
+)
+from app.utils.campaign_schedule_actions import cancel_campaign, reschedule_campaign
 from app.utils.template_variables import (
     extract_template_variables,
     missing_template_variables,
@@ -180,6 +190,13 @@ async def create_campaign(
         if not template_id or not recipients:
             raise HTTPException(400, "Template and recipients are required")
 
+        # Optional one-time schedule. The portal sends a local IST time
+        # (datetime-local input); API v1 has already required an offset.
+        try:
+            scheduled_at = resolve_schedule(payload.get("scheduled_at"), naive_is_ist=True)
+        except ScheduleError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
         duplicate_name = campaigns_col.find_one({
             "$and": [
                 {"$or": [{"user_id": current_user["_id"]}, {"user_id": str(current_user["_id"])}]},
@@ -223,7 +240,8 @@ async def create_campaign(
         cutting_threshold = int(current_user.get("cutting_threshold", 100))
 
         # 3. BILLING & CREDIT CHECK
-        cost = float(current_user.get("per_message_cost", 1.0)) * total_messages
+        per_message_cost = float(current_user.get("per_message_cost", 1.0))
+        cost = per_message_cost * total_messages
         wallet_balance = float(current_user.get("wallet_balance", 0))
         
         
@@ -258,11 +276,18 @@ async def create_campaign(
             created_by=current_user["_id"],
             message_mode="dynamic" if required_variables else "simple",
             template_variables=required_variables,
+            scheduled_at=scheduled_at,
+            schedule_timezone=DEFAULT_SCHEDULE_TIMEZONE,
+            per_message_cost=per_message_cost,
+            charged_amount=cost,
         )
        
         campaign_doc["created_at"] = datetime.now(IST)
         campaign_doc["updated_at"] = datetime.now(IST)
-        campaign_doc["status"] = "pending" # Prevents Sender/Puncher race conditions
+        # 'pending' prevents Sender/Puncher race conditions. A scheduled
+        # campaign stays 'scheduled'; the producer then inserts its messages
+        # as 'scheduled' and campaign_scheduler releases them on time.
+        campaign_doc["status"] = STATUS_SCHEDULED if scheduled_at else "pending"
 
         result = campaigns_col.insert_one(campaign_doc)
         campaign_id = result.inserted_id
@@ -282,11 +307,15 @@ async def create_campaign(
             }
             redis_client.lpush("rcs:campaign_upload", json.dumps(upload_job))
 
-        return {
+        response = {
             "status": "success",
             "message": "Campaign accepted. Processing in background.",
             "campaign_id": str(campaign_id)
         }
+        if scheduled_at:
+            response["message"] = f"Campaign scheduled for {format_ist(scheduled_at)} IST."
+            response["scheduled_at"] = scheduled_at.isoformat()
+        return response
 
     except HTTPException as he:
         # Re-raise the balance/validation error so FastAPI sends 402/400 to the UI
@@ -336,7 +365,8 @@ def campaign_list(
                 "queued_count": 1,
                 "sent_count": 1,
                 "delivered_count": 1,
-                "created_at": 1
+                "created_at": 1,
+                "scheduled_at": 1,
             }
         ).sort("created_at", -1)
     )
@@ -356,6 +386,9 @@ def campaign_list(
             c["created_at"] = ist_time.strftime("%d-%m-%Y %H:%M")
         else:
             c["created_at"] = "-"
+        c["scheduled_at_display"] = format_ist(c["scheduled_at"]) if c.get("scheduled_at") else None
+        # Pre-fills the reschedule picker (datetime-local, IST).
+        c["scheduled_at_input"] = format_ist(c["scheduled_at"], "%Y-%m-%dT%H:%M") if c.get("scheduled_at") else ""
 
     return templates.TemplateResponse(
         "campaigns/list.html",
@@ -382,11 +415,14 @@ async def view_campaign_details(
 ):
     page = max(1, page)
     limit = max(10, min(limit, 100))
-    campaign_oid = ObjectId(campaign_id)
-    campaign = campaigns_col.find_one({"_id": campaign_oid})
+    campaign_oid = to_object_id(campaign_id)
+    campaign = campaigns_col.find_one({"_id": campaign_oid}) if campaign_oid else None
 
-    if not campaign:
+    if not user_can_access_campaign(campaign, current_user):
         raise HTTPException(status_code=404, detail="Campaign not found")
+    campaign["scheduled_at_display"] = (
+        format_ist(campaign["scheduled_at"]) if campaign.get("scheduled_at") else None
+    )
 
     query = {"campaign_id": campaign_oid}
     if status:
@@ -445,12 +481,12 @@ async def export_campaign_data(
     status: str = None,
     current_user=Depends(get_current_user_ui),
 ):
-    campaign_oid = ObjectId(campaign_id)
+    campaign_oid = to_object_id(campaign_id)
     campaign = campaigns_col.find_one(
         {"_id": campaign_oid},
-        {"template_name": 1},
-    )
-    if not campaign:
+        {"template_name": 1, "user_id": 1},
+    ) if campaign_oid else None
+    if not user_can_access_campaign(campaign, current_user):
         raise HTTPException(status_code=404, detail="Campaign not found")
 
     template_name = campaign.get("template_name") or "-"
@@ -532,18 +568,24 @@ def clean_numbers_backend(lines):
 # GET: Campaign Progress
 # =====================================================
 @router.get("/progress/{campaign_id}")
-async def get_campaign_progress(campaign_id: str):
+async def get_campaign_progress(
+    campaign_id: str,
+    current_user=Depends(get_current_user_ui),
+):
     # Fetch using exact field names from your MongoDB Compass screenshot
+    campaign_oid = to_object_id(campaign_id)
     campaign = campaigns_col.find_one(
-        {"_id": ObjectId(campaign_id)},
+        {"_id": campaign_oid},
         {
+            "user_id": 1, "scheduled_at": 1,
             "tatak_number": 1, "total_numbers": 1, 
             "submitted_count": 1, "delivered_count": 1, 
             "read_count": 1, "failed_count": 1, 
             "clicked_count": 1, "replied_count": 1, "status": 1
         }
-    )
-    if not campaign: return {"total": 1}
+    ) if campaign_oid else None
+    if not user_can_access_campaign(campaign, current_user):
+        raise HTTPException(status_code=404, detail="Campaign not found")
 
     # Standardize output keys for the Frontend
     return {
@@ -554,5 +596,39 @@ async def get_campaign_progress(campaign_id: str):
         "failed": int(campaign.get("failed_count", 0)),
         "clicked": int(campaign.get("clicked_count", 0)),
         "replied": int(campaign.get("replied_count", 0)),
-        "status": campaign.get("status", "queued")
+        "status": campaign.get("status", "queued"),
+        "scheduled_at": format_ist(campaign["scheduled_at"]) if campaign.get("scheduled_at") else None,
+    }
+
+
+# =====================================================
+# POST: Reschedule / Cancel a scheduled campaign
+# =====================================================
+@router.post("/{campaign_id}/reschedule")
+def reschedule_scheduled_campaign(
+    campaign_id: str,
+    payload: dict,
+    current_user=Depends(get_current_user_ui),
+):
+    updated = reschedule_campaign(
+        campaign_id, payload.get("scheduled_at"), current_user, naive_is_ist=True
+    )
+    return {
+        "status": "success",
+        "message": f"Campaign rescheduled to {format_ist(updated['scheduled_at'])} IST.",
+        "scheduled_at": updated["scheduled_at"].isoformat() if updated.get("scheduled_at") else None,
+    }
+
+
+@router.post("/{campaign_id}/cancel")
+def cancel_scheduled_campaign(
+    campaign_id: str,
+    current_user=Depends(get_current_user_ui),
+):
+    updated = cancel_campaign(campaign_id, current_user)
+    refunded = float(updated.get("refunded_amount") or 0)
+    return {
+        "status": "success",
+        "message": f"Campaign cancelled. {refunded:g} refunded to wallet.",
+        "refunded_amount": refunded,
     }

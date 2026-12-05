@@ -24,6 +24,12 @@ def campaign_document(
     created_by=None,
     message_mode="simple",
     template_variables=None,
+
+    # Scheduling and billing snapshot
+    scheduled_at=None,
+    schedule_timezone="Asia/Kolkata",
+    per_message_cost=None,
+    charged_amount=None,
 ):
    # Calculate IST time once
     now_ist = datetime.now(IST).replace(tzinfo=None) # 🔥 THIS STRIPS THE UTC CONVERSION
@@ -61,7 +67,16 @@ def campaign_document(
         "cutting_target": int((((max(0, int(total_numbers) - int(cutting_threshold))) * float(cutting_percent)) / 100.0) + 0.5),
         "cutting_assigned": 0,
 
-        "status": "queued",
+        "status": "scheduled" if scheduled_at else "queued",
+
+        # Scheduling: scheduled_at is UTC; None means send now.
+        "scheduled_at": scheduled_at,
+        "schedule_timezone": schedule_timezone,
+        "released_at": None,
+
+        # Billing snapshot, used to refund a cancelled scheduled campaign.
+        "per_message_cost": None if per_message_cost is None else float(per_message_cost),
+        "charged_amount": None if charged_amount is None else float(charged_amount),
 
         "created_by": created_by or user_id,
         "created_at": now_ist,

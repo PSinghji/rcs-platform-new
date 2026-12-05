@@ -18,6 +18,8 @@ from pymongo.errors import DuplicateKeyError
 from app.api_v1.dependencies import get_api_user, get_owned_campaign
 from app.database import campaigns_col, db, messages_col, templates_col
 from app.modules.campaigns.routes import create_campaign as create_campaign_ui
+from app.utils.campaign_schedule_actions import cancel_campaign, reschedule_campaign
+from app.utils.scheduling import ScheduleError, resolve_schedule
 from app.utils.template_variables import normalize_variable_name
 
 
@@ -53,6 +55,13 @@ class CampaignCreateRequest(BaseModel):
             "When recipients is supplied, it takes precedence over numbers."
         ),
     )
+    scheduled_at: str | None = Field(
+        default=None,
+        description=(
+            "Optional one-time send time, ISO 8601 with a UTC offset, for example 2026-12-10T10:00:00+05:30. "
+            "Must be 5 minutes to 30 days ahead and between 9:00 AM and 9:00 PM IST. Omit to send now."
+        ),
+    )
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -61,6 +70,12 @@ class CampaignCreateRequest(BaseModel):
                     "campaign_name": "Simple November Campaign",
                     "template_id": "64f1234567890abcdef12345",
                     "numbers": ["9876543210", "+919123456789"],
+                },
+                {
+                    "campaign_name": "Scheduled December Campaign",
+                    "template_id": "64f1234567890abcdef12345",
+                    "numbers": ["9876543210"],
+                    "scheduled_at": "2026-12-10T10:00:00+05:30",
                 },
                 {
                     "campaign_name": "Personalized November Campaign",
@@ -79,6 +94,20 @@ class CampaignCreateRequest(BaseModel):
             ]
         }
     )
+
+
+class CampaignScheduleRequest(BaseModel):
+    scheduled_at: str = Field(
+        description="New send time, ISO 8601 with a UTC offset, for example 2026-12-10T15:30:00+05:30"
+    )
+
+
+def _iso(value):
+    if not value:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.isoformat()
 
 
 def _serialize_campaign(campaign: dict):
@@ -100,6 +129,9 @@ def _serialize_campaign(campaign: dict):
         "template_variables": campaign.get("template_variables", []),
         "created_at": campaign.get("created_at"),
         "completed_at": campaign.get("completed_at"),
+        "scheduled_at": _iso(campaign.get("scheduled_at")),
+        "cancelled_at": _iso(campaign.get("cancelled_at")),
+        "refunded_amount": campaign.get("refunded_amount"),
     }
 
 
@@ -172,10 +204,13 @@ def _validate_template(template_id: str):
     return template
 
 
-def _idempotency_fingerprint(campaign_name: str, template_id: str, numbers: list[str]):
+def _idempotency_fingerprint(campaign_name: str, template_id: str, numbers: list[str], scheduled_at: str = ""):
     digest = hashlib.sha256()
     digest.update(campaign_name.strip().encode())
     digest.update(template_id.encode())
+    if scheduled_at:
+        # Only mixed in when present, so send-now fingerprints are unchanged.
+        digest.update(b"scheduled_at:" + scheduled_at.encode())
     for number in numbers:
         digest.update(number.encode())
         digest.update(b"\n")
@@ -211,7 +246,14 @@ async def _create_campaign(
     recipients: list[dict],
     idempotency_key: str | None,
     user: dict,
+    scheduled_at: str | None = None,
 ):
+    try:
+        scheduled_at_utc = resolve_schedule(scheduled_at, naive_is_ist=False)
+    except ScheduleError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    scheduled_at_iso = scheduled_at_utc.isoformat() if scheduled_at_utc else ""
+
     campaign_name = campaign_name.strip()
     if not campaign_name:
         raise HTTPException(status_code=400, detail="Campaign name is required")
@@ -237,6 +279,7 @@ async def _create_campaign(
     fingerprint = _idempotency_fingerprint(
         campaign_name, template_id,
         [json.dumps(item, sort_keys=True, default=str) for item in normalized_recipients],
+        scheduled_at_iso,
     )
     previous_response = _reserve_request(user, idempotency_key, fingerprint)
     if previous_response:
@@ -248,6 +291,7 @@ async def _create_campaign(
                 "campaign_name": campaign_name,
                 "template_id": template_id,
                 "recipients": normalized_recipients,
+                "scheduled_at": scheduled_at_iso or None,
             },
             current_user=user,
         )
@@ -299,7 +343,9 @@ async def create_campaign_json(
             status_code=413,
             detail=f"JSON requests support at most {MAX_JSON_NUMBERS} numbers; use /campaigns/upload",
         )
-    return await _create_campaign(data.campaign_name, data.template_id, raw_recipients, idempotency_key, user)
+    return await _create_campaign(
+        data.campaign_name, data.template_id, raw_recipients, idempotency_key, user, data.scheduled_at
+    )
 
 
 @router.post(
@@ -329,6 +375,10 @@ async def create_campaign_json(
 async def create_campaign_upload(
     campaign_name: str = Form(..., description="Unique campaign display name"),
     template_id: str = Form(..., description="Approved template id returned by GET /api/v1/templates/approved"),
+    scheduled_at: str | None = Form(
+        default=None,
+        description="Optional send time, ISO 8601 with a UTC offset, e.g. 2026-12-10T10:00:00+05:30. Omit to send now.",
+    ),
     numbers_file: UploadFile = File(
         ...,
         description='CSV/TXT file containing numbers, or XLSX file with a "Mobile" column in the first worksheet.',
@@ -346,7 +396,7 @@ async def create_campaign_upload(
     recipients = _read_uploaded_recipients(numbers_file.filename or "", content)
     if len(recipients) > MAX_UPLOAD_NUMBERS:
         raise HTTPException(status_code=413, detail=f"A campaign supports at most {MAX_UPLOAD_NUMBERS} unique numbers")
-    return await _create_campaign(campaign_name, template_id, recipients, idempotency_key, user)
+    return await _create_campaign(campaign_name, template_id, recipients, idempotency_key, user, scheduled_at)
 
 
 @router.get("", include_in_schema=False)
@@ -388,6 +438,46 @@ def get_campaign_status(
 ):
     campaign = get_owned_campaign(campaign_id, user)
     return _serialize_campaign(campaign)
+
+
+@router.patch(
+    "/{campaign_id}/schedule",
+    summary="Reschedule Campaign",
+    description=(
+        "Change the send time of a scheduled campaign that has not started. Allowed until 1 minute before "
+        "the current send time. The new time follows the same rules as creation."
+    ),
+    responses={
+        400: {"description": "Invalid or out-of-window time"},
+        404: {"description": "Campaign not found"},
+        409: {"description": "Campaign is not scheduled, already started, or too close to its send time"},
+    },
+)
+def reschedule_campaign_api(
+    data: CampaignScheduleRequest,
+    campaign_id: str = Path(..., description="Campaign id"),
+    user=Depends(get_api_user),
+):
+    return _serialize_campaign(reschedule_campaign(campaign_id, data.scheduled_at, user, naive_is_ist=False))
+
+
+@router.post(
+    "/{campaign_id}/cancel",
+    summary="Cancel Scheduled Campaign",
+    description=(
+        "Cancel a scheduled campaign that has not started. The full campaign charge is refunded to the wallet."
+    ),
+    responses={
+        404: {"description": "Campaign not found"},
+        409: {"description": "Campaign is not scheduled, already started, or too close to its send time"},
+        503: {"description": "Campaign upload still in progress; retry shortly"},
+    },
+)
+def cancel_campaign_api(
+    campaign_id: str = Path(..., description="Campaign id"),
+    user=Depends(get_api_user),
+):
+    return _serialize_campaign(cancel_campaign(campaign_id, user))
 
 
 @router.get(

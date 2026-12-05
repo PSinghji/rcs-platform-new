@@ -56,6 +56,20 @@ def process_job(data):
         if not campaign:
             return
 
+        # Scheduling: the campaign status is read under the same lock the
+        # scheduler and cancel use, so a chunk is inserted either wholly
+        # before or wholly after a release/cancel.
+        campaign_status = campaign.get("status")
+        if campaign_status == "cancelled":
+            logger.info(
+                "Campaign %s was cancelled; skipping %s recipients",
+                campaign_id_text, len(recipients),
+            )
+            return
+        # Messages of a not-yet-released scheduled campaign are invisible to
+        # rcs_sender (it only reads "queued") until campaign_scheduler flips them.
+        message_status = "scheduled" if campaign_status in ("scheduled", "releasing") else "queued"
+
         total_required = int(campaign.get("total_numbers", 0))
         punched_before_batch = int(campaign.get("punched_count", 0))
         cutting_threshold = int(campaign.get("cutting_threshold", 100))
@@ -89,7 +103,7 @@ def process_job(data):
                     "user_id": user_id,
                     "mobile": mobile,
                     "variables": recipient.get("variables", {}),
-                    "status": "queued",
+                    "status": message_status,
                     "is_fake": is_fake,
                     "is_whitelisted": is_whitelisted,
                     "created_at": now,
@@ -115,8 +129,13 @@ def process_job(data):
 
         current_punched = int(updated_campaign.get("punched_count", 0))
         if current_punched >= total_required:
+            # Do not flip a scheduled (or cancelled) campaign to queued; the
+            # scheduler does that at send time.
             campaigns_col.update_one(
-                {"_id": campaign_id},
+                {
+                    "_id": campaign_id,
+                    "status": {"$nin": ["scheduled", "releasing", "cancelled"]},
+                },
                 {"$set": {"status": "queued", "updated_at": now}},
             )
             logger.info(

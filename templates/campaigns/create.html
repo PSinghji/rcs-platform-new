@@ -78,6 +78,23 @@
           </div>
         </div>
 
+        <div class="card border-0 shadow-sm rounded-4 mb-4">
+          <div class="card-body p-4">
+            <h6 class="fw-bold text-primary text-uppercase small mb-3">3. When to Send</h6>
+            <div class="btn-group w-100 mb-3" role="group">
+              <input type="radio" class="btn-check" name="sendMode" id="sendNow" value="now" checked onchange="toggleSchedule()">
+              <label class="btn btn-outline-primary" for="sendNow"><i class="fas fa-bolt me-1"></i> Send Now</label>
+              <input type="radio" class="btn-check" name="sendMode" id="sendLater" value="later" onchange="toggleSchedule()">
+              <label class="btn btn-outline-primary" for="sendLater"><i class="far fa-clock me-1"></i> Schedule</label>
+            </div>
+            <div id="scheduleBox" class="d-none">
+              <label class="form-label fw-bold small text-muted">Date &amp; Time (IST)</label>
+              <input type="datetime-local" class="form-control border-2 shadow-none" id="scheduled_at">
+              <div class="form-text">Between 9:00 AM and 9:00 PM IST, at least 5 minutes and at most 30 days from now. The wallet is charged now; cancelling before the send time refunds it in full.</div>
+            </div>
+          </div>
+        </div>
+
         <button type="submit" id="submitBtn" class="btn btn-primary btn-lg w-100 rounded-pill py-3 shadow-sm fw-bold">
           <i class="fas fa-paper-plane me-2"></i> Launch Campaign Now
         </button>
@@ -287,6 +304,33 @@ function processNumbers(str, clearImported = true) {
 }
 
 /**
+ * Schedule toggle
+ */
+function isScheduled() {
+  return document.getElementById('sendLater').checked;
+}
+
+function toggleSchedule() {
+  const scheduled = isScheduled();
+  document.getElementById('scheduleBox').classList.toggle('d-none', !scheduled);
+  document.getElementById('scheduled_at').required = scheduled;
+  document.getElementById('submitBtn').innerHTML = scheduled
+    ? '<i class="far fa-clock me-2"></i> Schedule Campaign'
+    : '<i class="fas fa-paper-plane me-2"></i> Launch Campaign Now';
+}
+
+// Client-side hint only; the server enforces the same rules.
+function scheduleProblem(value) {
+  if (!value) return 'Please pick a date and time.';
+  const [datePart, timePart] = value.split('T');
+  if (!timePart) return 'Please pick a date and time.';
+  const [hh, mm] = timePart.split(':').map(Number);
+  const minutes = hh * 60 + mm;
+  if (minutes < 9 * 60 || minutes > 21 * 60) return 'Pick a time between 9:00 AM and 9:00 PM IST.';
+  return null;
+}
+
+/**
  * 3. SUBMIT TO BACKEND
  */
 document.getElementById('campaignForm').onsubmit = async (e) => {
@@ -316,11 +360,20 @@ document.getElementById('campaignForm').onsubmit = async (e) => {
     });
   }
 
+  const scheduledAt = isScheduled() ? document.getElementById('scheduled_at').value : '';
+  if (isScheduled()) {
+    const problem = scheduleProblem(scheduledAt);
+    if (problem) {
+      return Swal.fire({ icon: 'warning', title: 'Check schedule time', text: problem });
+    }
+  }
+
   const payload = {
     campaign_name: document.getElementById('campaign_name').value,
     template_id: document.getElementById('template_id').value,
     numbers: required.length ? [] : numbers,
-    recipients: required.length ? importedRecipients : []
+    recipients: required.length ? importedRecipients : [],
+    scheduled_at: scheduledAt || null
   };
 
   try {
@@ -340,7 +393,7 @@ document.getElementById('campaignForm').onsubmit = async (e) => {
       // SUCCESS
       await Swal.fire({
         icon: 'success',
-        title: 'Campaign Launched!',
+        title: out.scheduled_at ? 'Campaign Scheduled!' : 'Campaign Launched!',
         text: out.message || 'Your campaign has been queued successfully.',
         timer: 2000,
         showConfirmButton: false
@@ -384,7 +437,7 @@ document.getElementById('campaignForm').onsubmit = async (e) => {
     });
   } finally {
     btn.disabled = false;
-    btn.innerHTML = '<i class="fas fa-paper-plane me-2"></i> Launch Campaign Now';
+    toggleSchedule();
   }
 };
 </script>

@@ -32,6 +32,11 @@
             <td class="ps-4">
               <div class="fw-bold text-dark">{{ c.campaign_name }}</div>
               <div class="text-muted extra-small mt-1">{{ c.created_at }}</div>
+              {% if c.scheduled_at_display %}
+              <div class="extra-small mt-1 {% if c.status == 'scheduled' %}text-primary fw-bold{% else %}text-muted{% endif %}">
+                <i class="far fa-clock me-1"></i>Scheduled: {{ c.scheduled_at_display }} IST
+              </div>
+              {% endif %}
             </td>
           
             <td class="text-center fw-bold h5" id="total-{{ c._id }}">
@@ -61,6 +66,12 @@
             <td class="text-center"><div id="status-badge-{{ c._id }}"></div></td>
           
             <td class="pe-4 text-end">
+              {% if c.status == 'scheduled' %}
+              <button type="button" class="btn btn-sm btn-outline-secondary rounded-3 me-1"
+                      onclick="rescheduleCampaign('{{ c._id }}', '{{ c.scheduled_at_input }}')">Reschedule</button>
+              <button type="button" class="btn btn-sm btn-outline-danger rounded-3 me-1"
+                      onclick="cancelCampaign('{{ c._id }}')">Cancel</button>
+              {% endif %}
               <a href="/ui/campaigns/view/{{ c._id }}" class="btn btn-sm btn-outline-primary rounded-3">Stats</a>
             </td>
           </tr>
@@ -84,6 +95,8 @@
     .text-dark { color: #212529 !important; }
     .bg-soft-success { background-color: #d4edda; color: #155724; border: 1px solid #c3e6cb; }
     .bg-soft-warning { background-color: #fff3cd; color: #856404; border: 1px solid #ffeeba; }
+    .bg-soft-info { background-color: #e7f1ff; color: #0a58ca; border: 1px solid #b6d4fe; }
+    .bg-soft-secondary { background-color: #f1f3f5; color: #6c757d; border: 1px solid #dee2e6; }
 </style>
 
 <script>
@@ -135,6 +148,14 @@
             if (badge) {
                 const status = (data.status || 'processing').toLowerCase();
                 const isFinished = status === 'completed' || (s.sent + s.failed) >= total;
+                if (status === 'scheduled') {
+                    badge.innerHTML = '<span class="badge bg-soft-info rounded-pill px-3">SCHEDULED</span>';
+                    return;
+                }
+                if (status === 'cancelled') {
+                    badge.innerHTML = '<span class="badge bg-soft-secondary rounded-pill px-3">CANCELLED</span>';
+                    return;
+                }
                 badge.innerHTML = isFinished 
                     ? '<span class="badge bg-soft-success rounded-pill px-3">Completed</span>'
                     : `<span class="badge bg-soft-warning rounded-pill px-3">${status.toUpperCase()}</span>`;
@@ -154,6 +175,52 @@
         return null;
     };
 
+    const postJson = async (url, body) => {
+        const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body || {})
+        });
+        let out = {};
+        try { out = await res.json(); } catch (e) {}
+        return { ok: res.ok, out };
+    };
+
+    window.rescheduleCampaign = async function(id, current) {
+        const { value: when } = await Swal.fire({
+            title: 'Reschedule campaign',
+            html: '<input type="datetime-local" id="swal-when" class="swal2-input" value="' + (current || '') + '">' +
+                  '<div class="small text-muted mt-2">9:00 AM to 9:00 PM IST, 5 minutes to 30 days ahead.</div>',
+            showCancelButton: true,
+            confirmButtonText: 'Save',
+            preConfirm: () => {
+                const v = document.getElementById('swal-when').value;
+                if (!v) { Swal.showValidationMessage('Pick a date and time'); }
+                return v;
+            }
+        });
+        if (!when) return;
+        const { ok, out } = await postJson(`/ui/campaigns/${id}/reschedule`, { scheduled_at: when });
+        await Swal.fire({ icon: ok ? 'success' : 'error', title: ok ? 'Rescheduled' : 'Could not reschedule', text: out.message || out.detail || '' });
+        if (ok) window.location.reload();
+    };
+
+    window.cancelCampaign = async function(id) {
+        const confirm = await Swal.fire({
+            icon: 'warning',
+            title: 'Cancel this campaign?',
+            text: 'It will not be sent and the full charge goes back to the wallet.',
+            showCancelButton: true,
+            confirmButtonText: 'Yes, cancel it',
+            cancelButtonText: 'Keep it',
+            confirmButtonColor: '#dc3545'
+        });
+        if (!confirm.isConfirmed) return;
+        const { ok, out } = await postJson(`/ui/campaigns/${id}/cancel`);
+        await Swal.fire({ icon: ok ? 'success' : 'error', title: ok ? 'Cancelled' : 'Could not cancel', text: out.message || out.detail || '' });
+        if (ok) window.location.reload();
+    };
+
     document.addEventListener('DOMContentLoaded', function() {
         document.querySelectorAll('.campaign-row').forEach(async (row) => {
             const id = row.getAttribute('data-id');
@@ -162,8 +229,10 @@
             // 1. ALWAYS Fetch immediately on load to ensure bars are not zero
             const currentStatus = await fetchAndUpdate(id);
 
-            // 2. Only start Polling if the campaign is NOT completed
-            if (currentStatus !== 'completed' && initialStatus !== 'completed') {
+            // 2. Only start Polling if the campaign is still running
+            // (scheduled/cancelled campaigns have nothing to poll).
+            const idle = ['completed', 'scheduled', 'cancelled'];
+            if (!idle.includes(currentStatus) && !idle.includes(initialStatus)) {
                 const poll = setInterval(async () => {
                     const status = await fetchAndUpdate(id);
                     if (status === 'completed') clearInterval(poll);
