@@ -1,3 +1,4 @@
+import os
 import smtplib
 import logging
 from email.mime.text import MIMEText
@@ -12,15 +13,23 @@ def send_campaign_alert(campaign_name, user_name, audience_count):
     """
     Sends an email alert to the admin when a new campaign is launched.
     """
-    # --- CONFIGURATION ---
-    SENDER_EMAIL = "rahulmskhandelwal@gmail.com"
-    SENDER_PASSWORD = "hadhpltdagecufze"  # 16-character app password
-    ADMIN_EMAIL = "pstanwarec@gmail.com" # The email that receives the alert
+    # Configure these through the service environment. With no recipient set,
+    # campaign creation does not send an email.
+    sender_email = os.getenv("RCS_CAMPAIGN_SMTP_USER", "").strip()
+    sender_password = os.getenv("RCS_CAMPAIGN_SMTP_PASSWORD", "")
+    recipient_email = os.getenv("RCS_CAMPAIGN_ALERT_EMAIL", "").strip()
+
+    if not recipient_email:
+        logger.info("Campaign email alert skipped: no recipient is configured")
+        return
+    if not sender_email or not sender_password:
+        logger.warning("Campaign email alert skipped: SMTP credentials are not configured")
+        return
     
     # --- EMAIL CONTENT ---
     msg = MIMEMultipart()
-    msg['From'] = SENDER_EMAIL
-    msg['To'] = ADMIN_EMAIL
+    msg['From'] = sender_email
+    msg['To'] = recipient_email
     msg['Subject'] = f"🚀 New Campaign Alert: {campaign_name}"
 
     now_ist = datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S')
@@ -49,7 +58,7 @@ def send_campaign_alert(campaign_name, user_name, audience_count):
     try:
         with smtplib.SMTP("smtp.gmail.com", 587) as server:
             server.starttls() # Secure the connection
-            server.login(SENDER_EMAIL, SENDER_PASSWORD)
+            server.login(sender_email, sender_password)
             server.send_message(msg)
             logger.info(f"✅ Admin notification sent for campaign: {campaign_name}")
     except Exception as e:
